@@ -14,8 +14,7 @@
   "author": "Kish",
   "license": "GPL-3.0",
   "dependencies": {
-    "@whiskeysockets/baileys": "npm:baileys@6.7.22",
-    "maher-zubair-baileys": "*",
+    "@whiskeysockets/baileys": "npm:baileys@7.2.0",
     "qrcode": "*",
     "awesome-phonenumber": "*",
     "pino": "*",
