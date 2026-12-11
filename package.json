@@ -1,3 +1,4 @@
+
 {
   "name": "raven-session-generator",
   "version": "1.0.0",
@@ -5,15 +6,15 @@
   "main": "./index.js",
   "engines": {
     "npm": ">=9.7.2",
-    "node": "20.x"
+    "node": ">=22 <23"
   },
   "scripts": {
     "start": "node index.js"
   },
-  "author": "Nick",
+  "author": "Kish",
   "license": "GPL-3.0",
   "dependencies": {
-    "@whiskeysockets/baileys": "npm:baileys@6.7.21",
+    "@whiskeysockets/baileys": "npm:baileys@6.7.22",
     "maher-zubair-baileys": "*",
     "qrcode": "*",
     "awesome-phonenumber": "*",
