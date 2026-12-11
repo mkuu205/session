@@ -1,3 +1,4 @@
+
 const { makeid } = require('./id');
 const express = require('express');
 const fs = require('fs');
@@ -13,170 +14,408 @@ const {
   Browsers,
   delay,
   makeCacheableSignalKeyStore
-} = require("@whiskeysockets/baileys");
+} = require('@whiskeysockets/baileys');
 
 const router = express.Router();
 
-/* temp folder */
-
-const tempDir = path.join(__dirname, "temp");
+const tempDir = path.join(__dirname, 'temp');
+const logger = pino({ level: 'silent' });
 
 if (!fs.existsSync(tempDir)) {
   fs.mkdirSync(tempDir, { recursive: true });
 }
 
-/* delete folder safely */
-
-function removeFile(p) {
-  if (!fs.existsSync(p)) return;
-  fs.rmSync(p, { recursive: true, force: true });
+function removeFile(folder) {
+  try {
+    if (fs.existsSync(folder)) {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  } catch (error) {
+    console.error('[CLEANUP] Failed:', error.message);
+  }
 }
 
 router.get('/', async (req, res) => {
   const id = makeid();
-  let num = req.query.number;
+  const sessionPath = path.join(tempDir, id);
+
+  let num = String(req.query.number || '').replace(/[^0-9]/g, '');
 
   if (!num) {
-    return res.send({
-      error: "Missing number. Example: ?number=254712345678"
+    return res.status(400).json({
+      error: 'Missing number. Example: ?number=254712345678'
     });
   }
 
-  num = num.replace(/[^0-9]/g, '');
+  if (num.length < 10 || num.length > 15) {
+    return res.status(400).json({
+      error: 'Invalid phone number. Use international format without +.'
+    });
+  }
 
-  async function RAVEN() {
-    const sessionPath = path.join(tempDir, id);
+  fs.mkdirSync(sessionPath, { recursive: true });
 
-    /* FIX: ensure session folder exists */
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  const shortSession = `kish_${sessionId}`;
 
-    if (!fs.existsSync(sessionPath)) {
-      fs.mkdirSync(sessionPath, { recursive: true });
+  let socketCount = 0;
+  let pairingCodeRequested = false;
+  let finished = false;
+  let deliveryComplete = false;
+  let deliveryPromise = null;
+
+  async function deliverSession(client, state, saveCreds) {
+    if (finished || deliveryComplete) return;
+
+    if (deliveryPromise) {
+      return deliveryPromise;
     }
 
-    try {
-      const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+    deliveryPromise = (async () => {
+      try {
+        console.log('[SESSION] Starting session generation...');
 
-      const client = makeWASocket({
+        // Make sure the latest credentials are persisted.
+        await saveCreds();
+
+        const credsPath = path.join(sessionPath, 'creds.json');
+
+        if (!fs.existsSync(credsPath)) {
+          throw new Error('Credentials file was not created.');
+        }
+
+        const raw = fs.readFileSync(credsPath, 'utf8');
+
+        if (!raw.trim()) {
+          throw new Error('Credentials file is empty.');
+        }
+
+        const sessionData = JSON.parse(raw);
+
+        if (!sessionData.me || !sessionData.me.id) {
+          throw new Error('Paired WhatsApp identity is missing from credentials.');
+        }
+
+        console.log('[SESSION] Credentials saved successfully.');
+
+        const db = await connectDB();
+
+        // Avoid creating duplicate session records during retries.
+        await db.collection('sessions').updateOne(
+          { id: sessionId },
+          {
+            $setOnInsert: {
+              id: sessionId,
+              session: sessionData,
+              createdAt: new Date()
+            }
+          },
+          { upsert: true }
+        );
+
+        console.log('[SESSION] Saved to MongoDB:', sessionId);
+
+        const recipient = client.user && client.user.id;
+
+        if (!recipient) {
+          throw new Error('WhatsApp user ID is unavailable.');
+        }
+
+        // Retry message delivery in case WhatsApp temporarily rejects it.
+        let firstMessage;
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            firstMessage = await client.sendMessage(recipient, {
+              text: 'Generating your session, please wait...'
+            });
+            break;
+          } catch (error) {
+            console.error(
+              `[MESSAGE] Initial message attempt ${attempt} failed:`,
+              error.message
+            );
+
+            if (attempt === 3) throw error;
+            await delay(2000);
+          }
+        }
+
+        let sessionMessage;
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            sessionMessage = await client.sendMessage(recipient, {
+              text: shortSession
+            });
+            break;
+          } catch (error) {
+            console.error(
+              `[MESSAGE] Session ID attempt ${attempt} failed:`,
+              error.message
+            );
+
+            if (attempt === 3) throw error;
+            await delay(2000);
+          }
+        }
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await client.sendMessage(
+              recipient,
+              {
+                text:
+                  'Kish-MD has been linked to your WhatsApp account!\n\n' +
+                  'Do NOT share this session ID with anyone.\n\n' +
+                  'Paste it in SESSION during deploy.\n\n' +
+                  `Example:\nSESSION=${shortSession}`
+              },
+              { quoted: sessionMessage || firstMessage }
+            );
+
+            break;
+          } catch (error) {
+            console.error(
+              `[MESSAGE] Confirmation attempt ${attempt} failed:`,
+              error.message
+            );
+
+            if (attempt === 3) throw error;
+            await delay(2000);
+          }
+        }
+
+        deliveryComplete = true;
+        finished = true;
+
+        console.log('[SUCCESS] Session ID delivered:', shortSession);
+
+        await delay(2000);
+
+        try {
+          client.ws.close();
+        } catch (error) {
+          console.log('[SOCKET] Close:', error.message);
+        }
+
+        await delay(1500);
+        removeFile(sessionPath);
+
+      } catch (error) {
+        console.error('[SESSION GENERATION ERROR]', error);
+
+        // Allow a subsequent successful connection to retry delivery.
+        deliveryPromise = null;
+
+        try {
+          client.ws.close();
+        } catch (_) {}
+      }
+    })();
+
+    return deliveryPromise;
+  }
+
+  async function startSocket() {
+    if (finished) return;
+
+    socketCount++;
+
+    const currentSocketNumber = socketCount;
+
+    console.log(`[SOCKET] Starting socket #${currentSocketNumber}`);
+
+    let client;
+
+    try {
+      const { state, saveCreds } =
+        await useMultiFileAuthState(sessionPath);
+
+      console.log('[AUTH] Registered:', state.creds.registered);
+      console.log('[AUTH] Identity present:', Boolean(state.creds.me?.id));
+
+      client = makeWASocket({
         auth: {
           creds: state.creds,
-          keys: makeCacheableSignalKeyStore(
-            state.keys,
-            pino({ level: 'fatal' })
-          )
+          keys: makeCacheableSignalKeyStore(state.keys, logger)
         },
+
+        logger,
+        browser: Browsers.windows('Edge'),
         printQRInTerminal: false,
-        logger: pino({ level: 'silent' }),
-        browser: Browsers.windows('Edge')
+        markOnlineOnConnect: true,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 15000
       });
 
-      client.ev.on('creds.update', saveCreds);
+      let closeHandled = false;
 
-      client.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect } = update;
-
-        if (connection === "connecting") {
-          console.log("🔄 Connecting to WhatsApp...");
-        }
-
-        if (connection === "open") {
-          console.log("✅ Connection Open");
-
-          const db = await connectDB();
-
-          await client.sendMessage(client.user.id, {
-            text: "Generating your session, please wait..."
-          });
-
-          const credsPath = path.join(sessionPath, "creds.json");
-          let sessionData = null;
-
-          while (!sessionData) {
-            if (fs.existsSync(credsPath)) {
-              const raw = fs.readFileSync(credsPath);
-
-              if (raw && raw.length > 100) {
-                sessionData = JSON.parse(raw);
-                break;
-              }
-            }
-
-            await delay(1000);
-          }
-
-          const sessionId = crypto.randomBytes(16).toString("hex");
-
-          await db.collection("sessions").insertOne({
-            id: sessionId,
-            session: sessionData
-          });
-
-          const shortSession = "kish_" + sessionId;
-
-          const session = await client.sendMessage(client.user.id, {
-            text: shortSession
-          });
-
-          await client.sendMessage(client.user.id, {
-            text:
-              "`Kish-MD has been linked to your WhatsApp account!\n\n" +
-              "Do NOT share this session ID with anyone.\n\n" +
-              "Paste it in SESSION during deploy.\n\n" +
-              "Example:\nSESSION=" + shortSession + "`"
-          }, { quoted: session });
-
-          await delay(2000);
+      const watchdog = setTimeout(() => {
+        if (!finished) {
+          console.error(
+            `[WATCHDOG] Socket #${currentSocketNumber} timed out. Restarting...`
+          );
 
           try {
-            await client.ws.close();
-          } catch {}
-
-          await delay(3000);
-
-          removeFile(sessionPath);
+            client.ws.close();
+          } catch (_) {}
         }
+      }, 60000);
 
-        if (connection === "close") {
-          const code = lastDisconnect?.error?.output?.statusCode;
-
-          console.log("Connection closed:", code);
-
-          if (code !== 401) {
-            console.log("🔁 Reconnecting...");
-            await delay(5000);
-            return RAVEN();
-          } else {
-            await delay(3000);
-            removeFile(sessionPath);
+      client.ev.process(async (events) => {
+        try {
+          // IMPORTANT:
+          // Persist credentials BEFORE processing the 515 close event.
+          if (events['creds.update']) {
+            await saveCreds();
+            console.log('[AUTH] Credentials persisted.');
           }
+
+          const update = events['connection.update'];
+
+          if (!update) return;
+
+          const {
+            connection,
+            lastDisconnect,
+            isNewLogin
+          } = update;
+
+          if (isNewLogin) {
+            console.log('[AUTH] WhatsApp reports a new login.');
+
+            // Persist the freshly paired credentials immediately.
+            await saveCreds();
+
+            console.log('[AUTH] New-login credentials saved.');
+          }
+
+          if (connection === 'connecting') {
+            console.log(
+              `[SOCKET] #${currentSocketNumber} connecting...`
+            );
+          }
+
+          if (connection === 'open') {
+            clearTimeout(watchdog);
+
+            console.log(
+              `[SUCCESS] Socket #${currentSocketNumber} is OPEN.`
+            );
+
+            console.log('[WHATSAPP] Logged in as:', client.user?.id);
+
+            if (!deliveryComplete) {
+              void deliverSession(client, state, saveCreds);
+            }
+          }
+
+          if (connection === 'close') {
+            clearTimeout(watchdog);
+
+            if (closeHandled || finished) return;
+
+            closeHandled = true;
+
+            const code =
+              lastDisconnect?.error?.output?.statusCode ||
+              lastDisconnect?.error?.statusCode;
+
+            const message =
+              lastDisconnect?.error?.message || 'Unknown disconnect';
+
+            console.error('[SOCKET] Connection closed.');
+            console.error('[SOCKET] Status code:', code);
+            console.error('[SOCKET] Reason:', message);
+
+            if (code === 401) {
+              console.error(
+                '[AUTH] WhatsApp logged out. A new pairing is required.'
+              );
+
+              finished = true;
+              removeFile(sessionPath);
+              return;
+            }
+
+            if (code === 440) {
+              console.error(
+                '[AUTH] Connection replaced by another linked session.'
+              );
+            }
+
+            // 515 means restart the socket with the saved credentials.
+            if (code === 515) {
+              console.log(
+                '[RECONNECT] Restart required. Reusing saved credentials.'
+              );
+            } else {
+              console.log('[RECONNECT] Retrying connection...');
+            }
+
+            // Do not delete the authentication folder here.
+            // The next socket must load the newly saved credentials.
+            await delay(code === 515 ? 250 : 3000);
+
+            if (!finished) {
+              void startSocket().catch(error => {
+                console.error('[RECONNECT ERROR]', error);
+              });
+            }
+          }
+
+        } catch (error) {
+          console.error('[EVENT PROCESSING ERROR]', error);
         }
       });
 
-      if (!client.authState.creds.registered) {
-        await delay(3000);
+      // Request a pairing code only once, on the initial socket.
+      if (
+        !state.creds.registered &&
+        !pairingCodeRequested &&
+        currentSocketNumber === 1
+      ) {
+        pairingCodeRequested = true;
 
-        const code = await client.requestPairingCode(num, "KISHTECH");
+        console.log('[PAIRING] Requesting pairing code...');
+
+        const code = await client.requestPairingCode(num, 'KISHTECH');
+
+        console.log('[PAIRING] Code generated successfully.');
 
         if (!res.headersSent) {
-          res.send({ code });
+          res.json({ code });
         }
       }
 
-    } catch (err) {
-      console.log("service restarted", err);
+    } catch (error) {
+      console.error(
+        `[SOCKET #${currentSocketNumber} ERROR]`,
+        error
+      );
 
-      await delay(3000);
+      if (currentSocketNumber === 1 && !res.headersSent) {
+        finished = true;
+        removeFile(sessionPath);
 
-      removeFile(sessionPath);
+        return res.status(500).json({
+          code: 'Service Currently Unavailable',
+          error: error.message
+        });
+      }
 
-      if (!res.headersSent) {
-        res.send({
-          code: "Service Currently Unavailable"
+      if (!finished) {
+        await delay(3000);
+        void startSocket().catch(err => {
+          console.error('[RESTART ERROR]', err);
         });
       }
     }
   }
 
-  await RAVEN();
+  await startSocket();
 });
 
 module.exports = router;
