@@ -1,4 +1,3 @@
-
 const { makeid } = require('./id');
 const express = require('express');
 const fs = require('fs');
@@ -14,556 +13,170 @@ const {
   Browsers,
   delay,
   makeCacheableSignalKeyStore
-} = require('@whiskeysockets/baileys');
+} = require("@whiskeysockets/baileys");
 
 const router = express.Router();
 
-const tempDir = path.join(__dirname, 'temp');
+/* temp folder */
+
+const tempDir = path.join(__dirname, "temp");
 
 if (!fs.existsSync(tempDir)) {
   fs.mkdirSync(tempDir, { recursive: true });
 }
 
-const logger = pino({ level: 'silent' });
+/* delete folder safely */
 
-function getStatusCode(error) {
-  return error?.output?.statusCode ||
-    error?.statusCode ||
-    null;
-}
-
-function getErrorMessage(error) {
-  return error?.message || String(error || 'Unknown error');
+function removeFile(p) {
+  if (!fs.existsSync(p)) return;
+  fs.rmSync(p, { recursive: true, force: true });
 }
 
 router.get('/', async (req, res) => {
   const id = makeid();
-
-  let num = String(req.query.number || '');
-  num = num.replace(/[^0-9]/g, '');
+  let num = req.query.number;
 
   if (!num) {
-    return res.status(400).json({
-      error: 'Missing number. Example: ?number=254712345678'
+    return res.send({
+      error: "Missing number. Example: ?number=254712345678"
     });
   }
 
-  if (num.length < 8 || num.length > 15) {
-    return res.status(400).json({
-      error: 'Invalid phone number. Include country code.'
-    });
-  }
+  num = num.replace(/[^0-9]/g, '');
 
-  const sessionPath = path.join(tempDir, id);
+  async function RAVEN() {
+    const sessionPath = path.join(tempDir, id);
 
-  let client = null;
-  let state = null;
-  let saveCreds = null;
+    /* FIX: ensure session folder exists */
 
-  let finished = false;
-  let socketClosed = false;
-  let pairingRequested = false;
-  let pairingCodeSent = false;
-  let sessionSaved = false;
-  let restartInProgress = false;
-
-  let socketGeneration = 0;
-  let pendingCredsWrite = Promise.resolve();
-
-  function sendResponse(status, data) {
-    if (res.headersSent || res.destroyed) return;
-
-    res.status(status).json(data);
-  }
-
-  /*
-   * Serialize credential writes.
-   */
-  function queueCredsSave() {
-    pendingCredsWrite = pendingCredsWrite
-      .then(async () => {
-        if (saveCreds) {
-          await saveCreds();
-        }
-      })
-      .catch(error => {
-        console.error(
-          '❌ Credential save error:',
-          error
-        );
-      });
-
-    return pendingCredsWrite;
-  }
-
-  async function flushCreds() {
-    await pendingCredsWrite;
-  }
-
-  /*
-   * Safely close the current socket.
-   */
-  function closeSocket() {
-    if (!client || socketClosed) return;
-
-    socketClosed = true;
+    if (!fs.existsSync(sessionPath)) {
+      fs.mkdirSync(sessionPath, { recursive: true });
+    }
 
     try {
-      client.end(new Error('Pairing operation finished'));
-    } catch (error) {
-      console.error(
-        'Socket shutdown error:',
-        error.message
-      );
-    }
-  }
+      const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
-  /*
-   * Finish a failed pairing operation.
-   */
-  async function finishFailure(message, status = 503) {
-    if (finished) return;
-
-    finished = true;
-
-    console.error('❌ Pairing failed:', message);
-
-    closeSocket();
-
-    await flushCreds();
-
-    sendResponse(status, {
-      error: message
-    });
-  }
-
-  /*
-   * Generate and save the session after WhatsApp
-   * confirms a successful connection.
-   */
-  async function saveSession() {
-    if (finished || sessionSaved) return;
-
-    if (!state?.creds?.registered || !client?.user) {
-      return;
-    }
-
-    sessionSaved = true;
-
-    try {
-      console.log('✅ WhatsApp account registered');
-
-      await flushCreds();
-
-      const credsPath = path.join(
-        sessionPath,
-        'creds.json'
-      );
-
-      if (!fs.existsSync(credsPath)) {
-        throw new Error('Credentials file not found');
-      }
-
-      const raw = await fs.promises.readFile(
-        credsPath,
-        'utf8'
-      );
-
-      if (!raw || raw.length < 100) {
-        throw new Error('Credentials file is incomplete');
-      }
-
-      const sessionData = JSON.parse(raw);
-
-      const db = await connectDB();
-
-      const sessionId = crypto.randomBytes(16).toString('hex');
-      const shortSession = 'kish_' + sessionId;
-
-      await db.collection('sessions').insertOne({
-        id: sessionId,
-        session: sessionData
-      });
-
-      console.log(
-        '💾 Session saved:',
-        shortSession
-      );
-
-      /*
-       * Deliver the session to the linked WhatsApp account.
-       */
-      try {
-        await client.sendMessage(client.user.id, {
-          text: 'Generating your session, please wait...'
-        });
-
-        const sessionMessage = await client.sendMessage(
-          client.user.id,
-          {
-            text: shortSession
-          }
-        );
-
-        await client.sendMessage(
-          client.user.id,
-          {
-            text:
-              'Kish-MD has been linked to your WhatsApp account!\n\n' +
-              'Do NOT share this session ID with anyone.\n\n' +
-              'Paste it in SESSION during deploy.\n\n' +
-              'Example:\nSESSION=' + shortSession
-          },
-          {
-            quoted: sessionMessage
-          }
-        );
-
-        console.log('📩 Session delivered successfully');
-
-      } catch (messageError) {
-        console.error(
-          'Session saved, but message delivery failed:',
-          messageError.message
-        );
-      }
-
-      finished = true;
-
-      sendResponse(200, {
-        status: 'success',
-        message: 'WhatsApp linked successfully',
-        session: shortSession
-      });
-
-      closeSocket();
-
-    } catch (error) {
-      console.error(
-        '❌ Session generation error:',
-        error
-      );
-
-      sessionSaved = false;
-
-      await finishFailure(
-        'WhatsApp connected, but session generation failed.'
-      );
-    }
-  }
-
-  /*
-   * Wait for the WebSocket to become ready.
-   * Check every 250ms instead of using one fixed delay.
-   */
-  async function waitForSocket(socket, generation) {
-    const maxWait = 20000;
-    const interval = 250;
-    const started = Date.now();
-
-    while (Date.now() - started < maxWait) {
-      if (
-        finished ||
-        socketClosed ||
-        generation !== socketGeneration
-      ) {
-        return false;
-      }
-
-      if (socket.ws.readyState === 1) {
-        return true;
-      }
-
-      if (
-        socket.ws.readyState === 2 ||
-        socket.ws.readyState === 3
-      ) {
-        return false;
-      }
-
-      await delay(interval);
-    }
-
-    return socket.ws.readyState === 1;
-  }
-
-  /*
-   * Request the custom KISHTECH pairing code.
-   */
-  async function requestCode(socket, generation) {
-    if (
-      finished ||
-      pairingRequested ||
-      pairingCodeSent ||
-      socketClosed ||
-      generation !== socketGeneration
-    ) {
-      return;
-    }
-
-    pairingRequested = true;
-
-    try {
-      console.log('⏳ Waiting for WhatsApp socket...');
-
-      const ready = await waitForSocket(
-        socket,
-        generation
-      );
-
-      if (
-        finished ||
-        socketClosed ||
-        generation !== socketGeneration
-      ) {
-        return;
-      }
-
-      if (!ready) {
-        throw new Error(
-          'WhatsApp connection did not become ready within 20 seconds'
-        );
-      }
-
-      if (state.creds.registered) {
-        console.log('ℹ️ Account already registered');
-        return;
-      }
-
-      console.log(
-        '📲 Requesting KISHTECH pairing code...'
-      );
-
-      const code = await socket.requestPairingCode(
-        num,
-        'KISHTECH'
-      );
-
-      if (
-        finished ||
-        socketClosed ||
-        generation !== socketGeneration
-      ) {
-        return;
-      }
-
-      pairingCodeSent = true;
-
-      console.log('✅ KISHTECH pairing code generated');
-
-      sendResponse(200, {
-        code
-      });
-
-    } catch (error) {
-      console.error(
-        '❌ Pairing code request failed:',
-        error
-      );
-
-      const status = getStatusCode(error);
-
-      await finishFailure(
-        status === 405
-          ? 'WhatsApp rejected the connection (405). Please try again later.'
-          : 'Unable to generate pairing code: ' +
-            getErrorMessage(error)
-      );
-    }
-  }
-
-  /*
-   * Start a WhatsApp socket.
-   * Only one socket may be active for this request.
-   */
-  async function startSocket() {
-    if (finished || restartInProgress) return;
-
-    restartInProgress = true;
-    socketClosed = false;
-
-    const generation = ++socketGeneration;
-
-    try {
-      await fs.promises.mkdir(sessionPath, {
-        recursive: true
-      });
-
-      const auth = await useMultiFileAuthState(
-        sessionPath
-      );
-
-      state = auth.state;
-      saveCreds = auth.saveCreds;
-
-      if (
-        finished ||
-        generation !== socketGeneration
-      ) {
-        restartInProgress = false;
-        return;
-      }
-
-      const socket = makeWASocket({
+      const client = makeWASocket({
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(
             state.keys,
-            logger
+            pino({ level: 'fatal' })
           )
         },
-
         printQRInTerminal: false,
-
-        logger,
-
-        browser: Browsers.windows('Edge'),
-
-        markOnlineOnConnect: false,
-
-        connectTimeoutMs: 60000,
-
-        defaultQueryTimeoutMs: 60000,
-
-        retryRequestDelayMs: 500
+        logger: pino({ level: 'silent' }),
+        browser: Browsers.windows('Edge')
       });
 
-      client = socket;
+      client.ev.on('creds.update', saveCreds);
 
-      /*
-       * Persist updated authentication credentials.
-       */
-      socket.ev.on('creds.update', () => {
-        queueCredsSave();
-      });
+      client.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect } = update;
 
-      /*
-       * Monitor WhatsApp connection events.
-       */
-      socket.ev.on(
-        'connection.update',
-        async update => {
-          if (
-            finished ||
-            generation !== socketGeneration
-          ) {
-            return;
-          }
+        if (connection === "connecting") {
+          console.log("🔄 Connecting to WhatsApp...");
+        }
 
-          const {
-            connection,
-            lastDisconnect
-          } = update;
+        if (connection === "open") {
+          console.log("✅ Connection Open");
 
-          if (connection === 'connecting') {
-            console.log(
-              '🔄 Connecting to WhatsApp...'
-            );
-          }
+          const db = await connectDB();
 
-          if (connection === 'open') {
-            console.log('✅ Connection Open');
+          await client.sendMessage(client.user.id, {
+            text: "Generating your session, please wait..."
+          });
 
-            restartInProgress = false;
+          const credsPath = path.join(sessionPath, "creds.json");
+          let sessionData = null;
 
-            await saveSession();
-          }
+          while (!sessionData) {
+            if (fs.existsSync(credsPath)) {
+              const raw = fs.readFileSync(credsPath);
 
-          if (connection === 'close') {
-            socketClosed = true;
-            restartInProgress = false;
-
-            const error = lastDisconnect?.error;
-            const status = getStatusCode(error);
-
-            console.error(
-              '❌ Connection closed:',
-              status,
-              getErrorMessage(error)
-            );
-
-            if (finished) return;
-
-            /*
-             * Handle the 515 restart request.
-             */
-            if (status === 515) {
-              console.log(
-                '🔁 WhatsApp requested socket restart'
-              );
-
-              await flushCreds();
-              await delay(1000);
-
-              if (!finished) {
-                await startSocket();
+              if (raw && raw.length > 100) {
+                sessionData = JSON.parse(raw);
+                break;
               }
-
-              return;
             }
 
-            /*
-             * Do not loop indefinitely on 405 or other
-             * unexpected connection failures.
-             */
-            await finishFailure(
-              status === 405
-                ? 'WhatsApp rejected the connection (405). Please try again.'
-                : 'WhatsApp connection closed. Please generate a new code.'
-            );
+            await delay(1000);
+          }
+
+          const sessionId = crypto.randomBytes(16).toString("hex");
+
+          await db.collection("sessions").insertOne({
+            id: sessionId,
+            session: sessionData
+          });
+
+          const shortSession = "kish_" + sessionId;
+
+          const session = await client.sendMessage(client.user.id, {
+            text: shortSession
+          });
+
+          await client.sendMessage(client.user.id, {
+            text:
+              "`Kish-MD has been linked to your WhatsApp account!\n\n" +
+              "Do NOT share this session ID with anyone.\n\n" +
+              "Paste it in SESSION during deploy.\n\n" +
+              "Example:\nSESSION=" + shortSession + "`"
+          }, { quoted: session });
+
+          await delay(2000);
+
+          try {
+            await client.ws.close();
+          } catch {}
+
+          await delay(3000);
+
+          removeFile(sessionPath);
+        }
+
+        if (connection === "close") {
+          const code = lastDisconnect?.error?.output?.statusCode;
+
+          console.log("Connection closed:", code);
+
+          if (code !== 401) {
+            console.log("🔁 Reconnecting...");
+            await delay(5000);
+            return RAVEN();
+          } else {
+            await delay(3000);
+            removeFile(sessionPath);
           }
         }
-      );
+      });
 
-      restartInProgress = false;
+      if (!client.authState.creds.registered) {
+        await delay(3000);
 
-      /*
-       * Request a pairing code for unregistered accounts.
-       */
-      if (!state.creds.registered && !pairingCodeSent) {
-        requestCode(socket, generation).catch(error => {
-          console.error(
-            'Pairing flow error:',
-            error
-          );
-        });
+        const code = await client.requestPairingCode(num, "KISHTECH");
+
+        if (!res.headersSent) {
+          res.send({ code });
+        }
       }
 
-    } catch (error) {
-      restartInProgress = false;
+    } catch (err) {
+      console.log("service restarted", err);
 
-      console.error(
-        '❌ Socket startup error:',
-        error
-      );
+      await delay(3000);
 
-      await finishFailure(
-        'Unable to start WhatsApp connection.'
-      );
+      removeFile(sessionPath);
+
+      if (!res.headersSent) {
+        res.send({
+          code: "Service Currently Unavailable"
+        });
+      }
     }
   }
 
-  /*
-   * Begin pairing.
-   */
-  try {
-    console.log(
-      '🚀 Starting pairing for:',
-      num
-    );
-
-    await startSocket();
-
-  } catch (error) {
-    console.error(
-      '❌ Fatal pairing error:',
-      error
-    );
-
-    await finishFailure(
-      'Pairing service is currently unavailable.'
-    );
-  }
+  await RAVEN();
 });
 
 module.exports = router;
