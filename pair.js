@@ -13,7 +13,8 @@ const {
   useMultiFileAuthState,
   Browsers,
   delay,
-  makeCacheableSignalKeyStore
+  makeCacheableSignalKeyStore,
+  jidNormalizedUser
 } = require('@whiskeysockets/baileys');
 
 const router = express.Router();
@@ -68,6 +69,7 @@ router.get('/', async (req, res) => {
   let saveQueue = Promise.resolve();
   let saveError = null;
 
+  // Serialize credential writes to prevent file conflicts.
   function queueCredentialSave(saveCreds) {
     saveQueue = saveQueue
       .then(async () => {
@@ -82,6 +84,51 @@ router.get('/', async (req, res) => {
     return saveQueue;
   }
 
+  // Send a message and log the actual result returned by Baileys.
+  async function sendLoggedMessage(client, recipient, label, content, options = {}) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        console.log(`[MESSAGE] ${label}: attempt ${attempt}`);
+        console.log(`[MESSAGE] Recipient: ${recipient}`);
+
+        const result = await client.sendMessage(
+          recipient,
+          content,
+          options
+        );
+
+        const messageId = result?.key?.id;
+
+        if (!messageId) {
+          throw new Error('sendMessage returned without a message ID.');
+        }
+
+        console.log(`[MESSAGE SENT] ${label}`, {
+          messageId,
+          remoteJid: result.key.remoteJid,
+          fromMe: result.key.fromMe
+        });
+
+        return result;
+
+      } catch (error) {
+        console.error(`[MESSAGE ERROR] ${label}`, {
+          attempt,
+          message: error.message,
+          stack: error.stack
+        });
+
+        if (attempt === 3) {
+          throw error;
+        }
+
+        await delay(3000);
+      }
+    }
+
+    throw new Error(`${label} failed after all attempts.`);
+  }
+
   async function deliverSession(client, saveCreds) {
     if (finished || sessionDelivered || sessionDeliveryStarted) return;
 
@@ -90,9 +137,9 @@ router.get('/', async (req, res) => {
     try {
       console.log('[SESSION] Preparing session...');
 
-      // Wait for all pending credential writes.
+      // Flush pending writes and persist the latest credentials.
       await saveQueue;
-      await saveCreds();
+      await queueCredentialSave(saveCreds);
 
       if (saveError) {
         throw saveError;
@@ -120,7 +167,6 @@ router.get('/', async (req, res) => {
 
       const db = await connectDB();
 
-      // Save once, even if message delivery needs to be retried.
       await db.collection('sessions').updateOne(
         { id: sessionId },
         {
@@ -135,67 +181,60 @@ router.get('/', async (req, res) => {
 
       console.log('[SESSION] Saved to MongoDB.');
 
-      const recipient = client.user?.id;
+      // Normalize the device-specific JID before sending to self.
+      const rawRecipient = client.user?.id;
+
+      if (!rawRecipient) {
+        throw new Error('WhatsApp user ID is unavailable.');
+      }
+
+      const recipient = jidNormalizedUser(rawRecipient);
 
       if (!recipient) {
-        throw new Error('WhatsApp recipient ID is unavailable.');
+        throw new Error('Could not normalize WhatsApp recipient JID.');
       }
 
-      // Send the session ID.
-      let sessionMessage;
+      console.log('[WHATSAPP IDENTITY]', {
+        rawId: rawRecipient,
+        normalizedRecipient: recipient,
+        lid: client.user?.lid || null
+      });
 
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          sessionMessage = await client.sendMessage(recipient, {
-            text: shortSession
-          });
-          break;
-        } catch (error) {
-          console.error(
-            `[MESSAGE] Attempt ${attempt} failed:`,
-            error.message
-          );
+      // Send the session ID first.
+      const sessionMessage = await sendLoggedMessage(
+        client,
+        recipient,
+        'SESSION ID',
+        { text: shortSession }
+      );
 
-          if (attempt === 3) throw error;
-
-          await delay(2000);
-        }
-      }
-
-      // Send the instructions.
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          await client.sendMessage(
-            recipient,
-            {
-              text:
-                'Kish-MD has been linked to your WhatsApp account!\n\n' +
-                'Do NOT share this session ID with anyone.\n\n' +
-                'Paste it in SESSION during deploy.\n\n' +
-                `Example:\nSESSION=${shortSession}`
-            },
-            { quoted: sessionMessage }
-          );
-
-          break;
-        } catch (error) {
-          console.error(
-            `[CONFIRMATION] Attempt ${attempt} failed:`,
-            error.message
-          );
-
-          if (attempt === 3) throw error;
-
-          await delay(2000);
-        }
-      }
+      // Send the instructions as a separate message.
+      await sendLoggedMessage(
+        client,
+        recipient,
+        'SESSION INSTRUCTIONS',
+        {
+          text:
+            'Kish-MD has been linked to your WhatsApp account!\n\n' +
+            'Do NOT share this session ID with anyone.\n\n' +
+            'Paste it in SESSION during deploy.\n\n' +
+            `Example:\nSESSION=${shortSession}`
+        },
+        { quoted: sessionMessage }
+      );
 
       sessionDelivered = true;
       finished = true;
 
-      console.log('[SUCCESS] Session delivered:', shortSession);
+      console.log('[SESSION SEND COMPLETE]', {
+        sessionId: shortSession,
+        recipient,
+        sessionMessageId: sessionMessage.key.id,
+        note: 'Baileys returned message IDs. This does not independently confirm delivery to the phone.'
+      });
 
-      await delay(1500);
+      // Allow time for outgoing messages to be processed.
+      await delay(5000);
 
       try {
         client.ws.close();
@@ -209,13 +248,15 @@ router.get('/', async (req, res) => {
       removeFile(sessionPath);
 
     } catch (error) {
-      console.error('[SESSION DELIVERY ERROR]', error);
+      console.error('[SESSION DELIVERY ERROR]', {
+        message: error.message,
+        stack: error.stack
+      });
 
-      // Permit another successful connection to retry delivery.
       sessionDeliveryStarted = false;
 
       if (!finished) {
-        console.log('[SESSION] Will retry after reconnection.');
+        console.log('[SESSION] Delivery did not complete. Auth files preserved.');
       }
     }
   }
@@ -243,11 +284,12 @@ router.get('/', async (req, res) => {
         }
 
         await startSocket();
+
       } catch (error) {
         console.error('[RECONNECT ERROR]', error);
         scheduleRestart('Restart attempt failed');
       }
-    }, 2000);
+    }, 3000);
   }
 
   async function startSocket() {
@@ -288,13 +330,18 @@ router.get('/', async (req, res) => {
       let socketClosed = false;
       let pairingRequestStarted = false;
 
-      // Serialize credential writes to prevent overlapping file operations.
       client.ev.on('creds.update', () => {
         void queueCredentialSave(saveCreds);
       });
 
       client.ev.on('connection.update', update => {
-        void handleConnectionUpdate(update);
+        handleConnectionUpdate(update).catch(error => {
+          console.error('[CONNECTION EVENT ERROR]', {
+            socket: currentNumber,
+            message: error.message,
+            stack: error.stack
+          });
+        });
       });
 
       async function handleConnectionUpdate(update) {
@@ -308,9 +355,7 @@ router.get('/', async (req, res) => {
           qrReceived: Boolean(qr)
         });
 
-        // IMPORTANT:
-        // Pairing-code request must wait for the QR event.
-        // Baileys emits this event after the socket is ready.
+        // Request the pairing code only after the QR event.
         if (
           qr &&
           !state.creds.registered &&
@@ -320,7 +365,7 @@ router.get('/', async (req, res) => {
           pairingRequestStarted = true;
 
           try {
-            console.log('[PAIRING] QR event received. Requesting code...');
+            console.log('[PAIRING] QR received. Requesting code...');
 
             const code = await client.requestPairingCode(
               num,
@@ -338,17 +383,14 @@ router.get('/', async (req, res) => {
           } catch (error) {
             console.error('[PAIRING CODE ERROR]', {
               message: error.message,
-              statusCode: error.output?.statusCode
+              statusCode: error.output?.statusCode,
+              stack: error.stack
             });
 
             pairingRequestStarted = false;
 
-            // Do not delete authentication files on a temporary error.
-            // If the socket is closed, its close event will restart it.
             if (error.output?.statusCode === 428) {
-              console.log(
-                '[PAIRING] Socket was not ready. Waiting for reconnection.'
-              );
+              console.log('[PAIRING] Socket not ready. Waiting for reconnection.');
             } else if (!res.headersSent && !res.destroyed) {
               res.status(503).json({
                 error: 'Could not generate pairing code. Please retry.'
@@ -363,11 +405,17 @@ router.get('/', async (req, res) => {
 
         if (connection === 'open') {
           console.log(`[SUCCESS] SOCKET #${currentNumber} OPEN`);
-          console.log('[WHATSAPP USER]', client.user?.id);
 
-          // Make sure the final credentials are saved.
-          await saveQueue;
-          await saveCreds();
+          console.log('[WHATSAPP USER]', {
+            id: client.user?.id,
+            lid: client.user?.lid || null
+          });
+
+          await queueCredentialSave(saveCreds);
+
+          if (saveError) {
+            throw saveError;
+          }
 
           if (!sessionDelivered) {
             await deliverSession(client, saveCreds);
@@ -392,7 +440,6 @@ router.get('/', async (req, res) => {
             message
           });
 
-          // Wait for credential writes before loading the next socket.
           await saveQueue;
 
           if (code === 401) {
@@ -415,20 +462,19 @@ router.get('/', async (req, res) => {
           }
 
           if (code === 515) {
-            console.log(
-              '[RECONNECT] 515 restart required. Reusing saved credentials.'
-            );
+            console.log('[RECONNECT] 515 restart required. Reusing saved credentials.');
           }
 
-          // Never remove sessionPath for 515, 428, or temporary errors.
           scheduleRestart(`Connection closed with ${code || 'unknown'}`);
         }
       }
 
     } catch (error) {
-      console.error(`[SOCKET #${currentNumber} ERROR]`, error);
+      console.error(`[SOCKET #${currentNumber} ERROR]`, {
+        message: error.message,
+        stack: error.stack
+      });
 
-      // Keep auth files intact. They may contain pairing credentials.
       if (!res.headersSent && !res.destroyed && currentNumber === 1) {
         res.status(503).json({
           error: 'WhatsApp connection could not be started.',
