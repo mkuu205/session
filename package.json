@@ -13,7 +13,7 @@
   "author": "Nick",
   "license": "GPL-3.0",
   "dependencies": {
-    "@whiskeysockets/baileys": "npm:wileys",
+    "@whiskeysockets/baileys": "npm:baileys@6.7.21",
     "maher-zubair-baileys": "*",
     "qrcode": "*",
     "awesome-phonenumber": "*",
