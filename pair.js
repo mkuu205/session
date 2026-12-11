@@ -21,9 +21,7 @@ const router = express.Router();
 const tempDir = path.join(__dirname, 'temp');
 const logger = pino({ level: 'silent' });
 
-if (!fs.existsSync(tempDir)) {
-  fs.mkdirSync(tempDir, { recursive: true });
-}
+fs.mkdirSync(tempDir, { recursive: true });
 
 function removeFile(folder) {
   try {
@@ -31,7 +29,7 @@ function removeFile(folder) {
       fs.rmSync(folder, { recursive: true, force: true });
     }
   } catch (error) {
-    console.error('[CLEANUP] Failed:', error.message);
+    console.error('[CLEANUP ERROR]', error.message);
   }
 }
 
@@ -39,7 +37,7 @@ router.get('/', async (req, res) => {
   const id = makeid();
   const sessionPath = path.join(tempDir, id);
 
-  let num = String(req.query.number || '').replace(/[^0-9]/g, '');
+  const num = String(req.query.number || '').replace(/\D/g, '');
 
   if (!num) {
     return res.status(400).json({
@@ -49,7 +47,7 @@ router.get('/', async (req, res) => {
 
   if (num.length < 10 || num.length > 15) {
     return res.status(400).json({
-      error: 'Invalid phone number. Use international format without +.'
+      error: 'Invalid phone number. Use country code without +.'
     });
   }
 
@@ -58,359 +56,388 @@ router.get('/', async (req, res) => {
   const sessionId = crypto.randomBytes(16).toString('hex');
   const shortSession = `kish_${sessionId}`;
 
-  let socketCount = 0;
-  let pairingCodeRequested = false;
+  let activeSocket = null;
+  let socketNumber = 0;
+
   let finished = false;
-  let deliveryComplete = false;
-  let deliveryPromise = null;
+  let pairingCodeSent = false;
+  let sessionDeliveryStarted = false;
+  let sessionDelivered = false;
+  let restartScheduled = false;
 
-  async function deliverSession(client, state, saveCreds) {
-    if (finished || deliveryComplete) return;
+  let saveQueue = Promise.resolve();
+  let saveError = null;
 
-    if (deliveryPromise) {
-      return deliveryPromise;
-    }
-
-    deliveryPromise = (async () => {
-      try {
-        console.log('[SESSION] Starting session generation...');
-
-        // Make sure the latest credentials are persisted.
+  function queueCredentialSave(saveCreds) {
+    saveQueue = saveQueue
+      .then(async () => {
         await saveCreds();
+        saveError = null;
+      })
+      .catch(error => {
+        saveError = error;
+        console.error('[AUTH SAVE ERROR]', error);
+      });
 
-        const credsPath = path.join(sessionPath, 'creds.json');
+    return saveQueue;
+  }
 
-        if (!fs.existsSync(credsPath)) {
-          throw new Error('Credentials file was not created.');
-        }
+  async function deliverSession(client, saveCreds) {
+    if (finished || sessionDelivered || sessionDeliveryStarted) return;
 
-        const raw = fs.readFileSync(credsPath, 'utf8');
+    sessionDeliveryStarted = true;
 
-        if (!raw.trim()) {
-          throw new Error('Credentials file is empty.');
-        }
+    try {
+      console.log('[SESSION] Preparing session...');
 
-        const sessionData = JSON.parse(raw);
+      // Wait for all pending credential writes.
+      await saveQueue;
+      await saveCreds();
 
-        if (!sessionData.me || !sessionData.me.id) {
-          throw new Error('Paired WhatsApp identity is missing from credentials.');
-        }
-
-        console.log('[SESSION] Credentials saved successfully.');
-
-        const db = await connectDB();
-
-        // Avoid creating duplicate session records during retries.
-        await db.collection('sessions').updateOne(
-          { id: sessionId },
-          {
-            $setOnInsert: {
-              id: sessionId,
-              session: sessionData,
-              createdAt: new Date()
-            }
-          },
-          { upsert: true }
-        );
-
-        console.log('[SESSION] Saved to MongoDB:', sessionId);
-
-        const recipient = client.user && client.user.id;
-
-        if (!recipient) {
-          throw new Error('WhatsApp user ID is unavailable.');
-        }
-
-        // Retry message delivery in case WhatsApp temporarily rejects it.
-        let firstMessage;
-
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            firstMessage = await client.sendMessage(recipient, {
-              text: 'Generating your session, please wait...'
-            });
-            break;
-          } catch (error) {
-            console.error(
-              `[MESSAGE] Initial message attempt ${attempt} failed:`,
-              error.message
-            );
-
-            if (attempt === 3) throw error;
-            await delay(2000);
-          }
-        }
-
-        let sessionMessage;
-
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            sessionMessage = await client.sendMessage(recipient, {
-              text: shortSession
-            });
-            break;
-          } catch (error) {
-            console.error(
-              `[MESSAGE] Session ID attempt ${attempt} failed:`,
-              error.message
-            );
-
-            if (attempt === 3) throw error;
-            await delay(2000);
-          }
-        }
-
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            await client.sendMessage(
-              recipient,
-              {
-                text:
-                  'Kish-MD has been linked to your WhatsApp account!\n\n' +
-                  'Do NOT share this session ID with anyone.\n\n' +
-                  'Paste it in SESSION during deploy.\n\n' +
-                  `Example:\nSESSION=${shortSession}`
-              },
-              { quoted: sessionMessage || firstMessage }
-            );
-
-            break;
-          } catch (error) {
-            console.error(
-              `[MESSAGE] Confirmation attempt ${attempt} failed:`,
-              error.message
-            );
-
-            if (attempt === 3) throw error;
-            await delay(2000);
-          }
-        }
-
-        deliveryComplete = true;
-        finished = true;
-
-        console.log('[SUCCESS] Session ID delivered:', shortSession);
-
-        await delay(2000);
-
-        try {
-          client.ws.close();
-        } catch (error) {
-          console.log('[SOCKET] Close:', error.message);
-        }
-
-        await delay(1500);
-        removeFile(sessionPath);
-
-      } catch (error) {
-        console.error('[SESSION GENERATION ERROR]', error);
-
-        // Allow a subsequent successful connection to retry delivery.
-        deliveryPromise = null;
-
-        try {
-          client.ws.close();
-        } catch (_) {}
+      if (saveError) {
+        throw saveError;
       }
-    })();
 
-    return deliveryPromise;
+      const credsPath = path.join(sessionPath, 'creds.json');
+
+      if (!fs.existsSync(credsPath)) {
+        throw new Error('creds.json was not created.');
+      }
+
+      const raw = fs.readFileSync(credsPath, 'utf8');
+
+      if (!raw.trim()) {
+        throw new Error('creds.json is empty.');
+      }
+
+      const sessionData = JSON.parse(raw);
+
+      if (!sessionData.registered || !sessionData.me?.id) {
+        throw new Error('WhatsApp authentication is not fully registered.');
+      }
+
+      console.log('[SESSION] Credentials verified.');
+
+      const db = await connectDB();
+
+      // Save once, even if message delivery needs to be retried.
+      await db.collection('sessions').updateOne(
+        { id: sessionId },
+        {
+          $setOnInsert: {
+            id: sessionId,
+            session: sessionData,
+            createdAt: new Date()
+          }
+        },
+        { upsert: true }
+      );
+
+      console.log('[SESSION] Saved to MongoDB.');
+
+      const recipient = client.user?.id;
+
+      if (!recipient) {
+        throw new Error('WhatsApp recipient ID is unavailable.');
+      }
+
+      // Send the session ID.
+      let sessionMessage;
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          sessionMessage = await client.sendMessage(recipient, {
+            text: shortSession
+          });
+          break;
+        } catch (error) {
+          console.error(
+            `[MESSAGE] Attempt ${attempt} failed:`,
+            error.message
+          );
+
+          if (attempt === 3) throw error;
+
+          await delay(2000);
+        }
+      }
+
+      // Send the instructions.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await client.sendMessage(
+            recipient,
+            {
+              text:
+                'Kish-MD has been linked to your WhatsApp account!\n\n' +
+                'Do NOT share this session ID with anyone.\n\n' +
+                'Paste it in SESSION during deploy.\n\n' +
+                `Example:\nSESSION=${shortSession}`
+            },
+            { quoted: sessionMessage }
+          );
+
+          break;
+        } catch (error) {
+          console.error(
+            `[CONFIRMATION] Attempt ${attempt} failed:`,
+            error.message
+          );
+
+          if (attempt === 3) throw error;
+
+          await delay(2000);
+        }
+      }
+
+      sessionDelivered = true;
+      finished = true;
+
+      console.log('[SUCCESS] Session delivered:', shortSession);
+
+      await delay(1500);
+
+      try {
+        client.ws.close();
+      } catch (error) {
+        console.log('[SOCKET CLOSE]', error.message);
+      }
+
+      await saveQueue;
+      await delay(1000);
+
+      removeFile(sessionPath);
+
+    } catch (error) {
+      console.error('[SESSION DELIVERY ERROR]', error);
+
+      // Permit another successful connection to retry delivery.
+      sessionDeliveryStarted = false;
+
+      if (!finished) {
+        console.log('[SESSION] Will retry after reconnection.');
+      }
+    }
+  }
+
+  function scheduleRestart(reason) {
+    if (finished || restartScheduled) return;
+
+    restartScheduled = true;
+
+    console.log('[RECONNECT] Scheduling restart:', reason);
+
+    setTimeout(async () => {
+      restartScheduled = false;
+
+      if (finished) return;
+
+      try {
+        await saveQueue;
+
+        if (saveError) {
+          console.error(
+            '[RECONNECT] Credential save previously failed:',
+            saveError.message
+          );
+        }
+
+        await startSocket();
+      } catch (error) {
+        console.error('[RECONNECT ERROR]', error);
+        scheduleRestart('Restart attempt failed');
+      }
+    }, 2000);
   }
 
   async function startSocket() {
     if (finished) return;
 
-    socketCount++;
+    socketNumber++;
 
-    const currentSocketNumber = socketCount;
+    const currentNumber = socketNumber;
 
-    console.log(`[SOCKET] Starting socket #${currentSocketNumber}`);
-
-    let client;
+    console.log(`[SOCKET] Starting socket #${currentNumber}`);
 
     try {
       const { state, saveCreds } =
         await useMultiFileAuthState(sessionPath);
 
       console.log('[AUTH] Registered:', state.creds.registered);
-      console.log('[AUTH] Identity present:', Boolean(state.creds.me?.id));
+      console.log('[AUTH] Identity:', Boolean(state.creds.me?.id));
 
-      client = makeWASocket({
+      const client = makeWASocket({
         auth: {
           creds: state.creds,
           keys: makeCacheableSignalKeyStore(state.keys, logger)
         },
 
         logger,
-        browser: Browsers.windows('Edge'),
+        browser: Browsers.windows('Chrome'),
+
         printQRInTerminal: false,
-        markOnlineOnConnect: true,
+        markOnlineOnConnect: false,
+
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
-        keepAliveIntervalMs: 15000
+        keepAliveIntervalMs: 30000
       });
 
-      let closeHandled = false;
+      activeSocket = client;
 
-      const watchdog = setTimeout(() => {
-        if (!finished) {
-          console.error(
-            `[WATCHDOG] Socket #${currentSocketNumber} timed out. Restarting...`
-          );
+      let socketClosed = false;
+      let pairingRequestStarted = false;
+
+      // Serialize credential writes to prevent overlapping file operations.
+      client.ev.on('creds.update', () => {
+        void queueCredentialSave(saveCreds);
+      });
+
+      client.ev.on('connection.update', update => {
+        void handleConnectionUpdate(update);
+      });
+
+      async function handleConnectionUpdate(update) {
+        if (finished || activeSocket !== client) return;
+
+        const { connection, qr, lastDisconnect } = update;
+
+        console.log('[CONNECTION UPDATE]', {
+          socket: currentNumber,
+          connection,
+          qrReceived: Boolean(qr)
+        });
+
+        // IMPORTANT:
+        // Pairing-code request must wait for the QR event.
+        // Baileys emits this event after the socket is ready.
+        if (
+          qr &&
+          !state.creds.registered &&
+          !pairingCodeSent &&
+          !pairingRequestStarted
+        ) {
+          pairingRequestStarted = true;
 
           try {
-            client.ws.close();
-          } catch (_) {}
-        }
-      }, 60000);
+            console.log('[PAIRING] QR event received. Requesting code...');
 
-      client.ev.process(async (events) => {
-        try {
-          // IMPORTANT:
-          // Persist credentials BEFORE processing the 515 close event.
-          if (events['creds.update']) {
-            await saveCreds();
-            console.log('[AUTH] Credentials persisted.');
-          }
-
-          const update = events['connection.update'];
-
-          if (!update) return;
-
-          const {
-            connection,
-            lastDisconnect,
-            isNewLogin
-          } = update;
-
-          if (isNewLogin) {
-            console.log('[AUTH] WhatsApp reports a new login.');
-
-            // Persist the freshly paired credentials immediately.
-            await saveCreds();
-
-            console.log('[AUTH] New-login credentials saved.');
-          }
-
-          if (connection === 'connecting') {
-            console.log(
-              `[SOCKET] #${currentSocketNumber} connecting...`
-            );
-          }
-
-          if (connection === 'open') {
-            clearTimeout(watchdog);
-
-            console.log(
-              `[SUCCESS] Socket #${currentSocketNumber} is OPEN.`
+            const code = await client.requestPairingCode(
+              num,
+              'KISHTECH'
             );
 
-            console.log('[WHATSAPP] Logged in as:', client.user?.id);
+            pairingCodeSent = true;
 
-            if (!deliveryComplete) {
-              void deliverSession(client, state, saveCreds);
-            }
-          }
+            console.log('[PAIRING] Code generated successfully.');
 
-          if (connection === 'close') {
-            clearTimeout(watchdog);
-
-            if (closeHandled || finished) return;
-
-            closeHandled = true;
-
-            const code =
-              lastDisconnect?.error?.output?.statusCode ||
-              lastDisconnect?.error?.statusCode;
-
-            const message =
-              lastDisconnect?.error?.message || 'Unknown disconnect';
-
-            console.error('[SOCKET] Connection closed.');
-            console.error('[SOCKET] Status code:', code);
-            console.error('[SOCKET] Reason:', message);
-
-            if (code === 401) {
-              console.error(
-                '[AUTH] WhatsApp logged out. A new pairing is required.'
-              );
-
-              finished = true;
-              removeFile(sessionPath);
-              return;
+            if (!res.headersSent && !res.destroyed) {
+              res.json({ code });
             }
 
-            if (code === 440) {
-              console.error(
-                '[AUTH] Connection replaced by another linked session.'
-              );
-            }
+          } catch (error) {
+            console.error('[PAIRING CODE ERROR]', {
+              message: error.message,
+              statusCode: error.output?.statusCode
+            });
 
-            // 515 means restart the socket with the saved credentials.
-            if (code === 515) {
+            pairingRequestStarted = false;
+
+            // Do not delete authentication files on a temporary error.
+            // If the socket is closed, its close event will restart it.
+            if (error.output?.statusCode === 428) {
               console.log(
-                '[RECONNECT] Restart required. Reusing saved credentials.'
+                '[PAIRING] Socket was not ready. Waiting for reconnection.'
               );
-            } else {
-              console.log('[RECONNECT] Retrying connection...');
-            }
-
-            // Do not delete the authentication folder here.
-            // The next socket must load the newly saved credentials.
-            await delay(code === 515 ? 250 : 3000);
-
-            if (!finished) {
-              void startSocket().catch(error => {
-                console.error('[RECONNECT ERROR]', error);
+            } else if (!res.headersSent && !res.destroyed) {
+              res.status(503).json({
+                error: 'Could not generate pairing code. Please retry.'
               });
             }
           }
-
-        } catch (error) {
-          console.error('[EVENT PROCESSING ERROR]', error);
         }
-      });
 
-      // Request a pairing code only once, on the initial socket.
-      if (
-        !state.creds.registered &&
-        !pairingCodeRequested &&
-        currentSocketNumber === 1
-      ) {
-        pairingCodeRequested = true;
+        if (connection === 'connecting') {
+          console.log(`[SOCKET] #${currentNumber} connecting...`);
+        }
 
-        console.log('[PAIRING] Requesting pairing code...');
+        if (connection === 'open') {
+          console.log(`[SUCCESS] SOCKET #${currentNumber} OPEN`);
+          console.log('[WHATSAPP USER]', client.user?.id);
 
-        const code = await client.requestPairingCode(num, 'KISHTECH');
+          // Make sure the final credentials are saved.
+          await saveQueue;
+          await saveCreds();
 
-        console.log('[PAIRING] Code generated successfully.');
+          if (!sessionDelivered) {
+            await deliverSession(client, saveCreds);
+          }
+        }
 
-        if (!res.headersSent) {
-          res.json({ code });
+        if (connection === 'close') {
+          if (socketClosed || finished) return;
+
+          socketClosed = true;
+
+          const code =
+            lastDisconnect?.error?.output?.statusCode ||
+            lastDisconnect?.error?.statusCode;
+
+          const message =
+            lastDisconnect?.error?.message || 'Unknown disconnect';
+
+          console.error('[SOCKET CLOSED]', {
+            socket: currentNumber,
+            code,
+            message
+          });
+
+          // Wait for credential writes before loading the next socket.
+          await saveQueue;
+
+          if (code === 401) {
+            console.error('[AUTH] Logged out. New pairing required.');
+
+            finished = true;
+            removeFile(sessionPath);
+
+            if (!res.headersSent && !res.destroyed) {
+              res.status(401).json({
+                error: 'WhatsApp logged out. Please pair again.'
+              });
+            }
+
+            return;
+          }
+
+          if (code === 440) {
+            console.error('[AUTH] Session replaced by another connection.');
+          }
+
+          if (code === 515) {
+            console.log(
+              '[RECONNECT] 515 restart required. Reusing saved credentials.'
+            );
+          }
+
+          // Never remove sessionPath for 515, 428, or temporary errors.
+          scheduleRestart(`Connection closed with ${code || 'unknown'}`);
         }
       }
 
     } catch (error) {
-      console.error(
-        `[SOCKET #${currentSocketNumber} ERROR]`,
-        error
-      );
+      console.error(`[SOCKET #${currentNumber} ERROR]`, error);
 
-      if (currentSocketNumber === 1 && !res.headersSent) {
-        finished = true;
-        removeFile(sessionPath);
-
-        return res.status(500).json({
-          code: 'Service Currently Unavailable',
-          error: error.message
+      // Keep auth files intact. They may contain pairing credentials.
+      if (!res.headersSent && !res.destroyed && currentNumber === 1) {
+        res.status(503).json({
+          error: 'WhatsApp connection could not be started.',
+          details: error.message
         });
       }
 
       if (!finished) {
-        await delay(3000);
-        void startSocket().catch(err => {
-          console.error('[RESTART ERROR]', err);
-        });
+        scheduleRestart('Socket initialization failed');
       }
     }
   }
